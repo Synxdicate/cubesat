@@ -1,0 +1,6 @@
+CREATE TABLE uploads (
+  id SERIAL PRIMARY KEY,
+  filename TEXT NOT NULL,
+  filepath TEXT NOT NULL,
+  uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
