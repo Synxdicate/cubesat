@@ -1,30 +1,32 @@
+import type { Metadata } from "next";
+import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
-import Link from "next/link";
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+const geistSans = Geist({
+  variable: "--font-geist-sans",
+  subsets: ["latin"],
+});
+
+const geistMono = Geist_Mono({
+  variable: "--font-geist-mono",
+  subsets: ["latin"],
+});
+
+export const metadata: Metadata = {
+  title: "OpenSat - CubeSat Operating System",
+  description: "Modern cloud-based platform to manage and monitor CubeSat missions",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
   return (
-    <html lang="th">
-      <body className="bg-black text-green-400 font-mono">
-        {/* Navigation Bar */}
-        <nav className="bg-gray-900 border-b border-green-700 p-4">
-          <div className="container mx-auto flex items-center justify-between">
-            <h1 className="text-xl font-bold">🛰️ CubeSat Control Center</h1>
-            <div className="flex gap-4">
-              <Link 
-                href="/upload" 
-                className="hover:text-green-300 transition-colors"
-              >
-                📤 Upload
-              </Link>
-              <Link 
-                href="/log" 
-                className="hover:text-green-300 transition-colors"
-              >
-                📡 Logs
-              </Link>
-            </div>
-          </div>
-        </nav>
+    <html lang="en">
+      <body
+        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
+      >
         {children}
       </body>
     </html>

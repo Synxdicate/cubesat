@@ -1,43 +1,119 @@
 import { NextRequest, NextResponse } from "next/server";
 import { SerialPort } from "serialport";
+import { ReadlineParser } from "@serialport/parser-readline";
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 
-// ⚠️ ควรใช้ environment variable แทน hardcode
 const SERIAL_PATH = process.env.SERIAL_PORT || "/dev/ttyUSB0";
 const BAUD_RATE = 115200;
 const CHUNK_SIZE = 128;
+const MAX_RETRIES = 3;
+const ACK_TIMEOUT = 5000; // 5 seconds
 
-// ⚠️ ปัญหา: สร้าง serial port ใหม่ทุกครั้ง ควรใช้ singleton pattern
 let serialPort: SerialPort | null = null;
+let parser: ReadlineParser | null = null;
 
-function getSerialPort(): Promise<SerialPort> {
+// Calculate CRC32
+function calculateCRC32(buffer: Buffer): number {
+  return crypto.createHash('crc32').update(buffer).digest().readUInt32BE(0);
+}
+
+// Get or create serial port
+async function getSerialPort(): Promise<SerialPort> {
+  if (serialPort?.isOpen) {
+    return serialPort;
+  }
+
   return new Promise((resolve, reject) => {
-    if (serialPort && serialPort.isOpen) {
-      resolve(serialPort);
-      return;
-    }
-
     serialPort = new SerialPort({
       path: SERIAL_PATH,
       baudRate: BAUD_RATE,
     });
 
+    parser = serialPort.pipe(new ReadlineParser({ delimiter: "\n" }));
+
     serialPort.on("open", () => {
-      console.log("Serial port opened");
+      console.log("✓ Serial port opened");
       resolve(serialPort!);
     });
 
     serialPort.on("error", (err) => {
-      console.error("Serial port error:", err);
+      console.error("✗ Serial port error:", err);
       serialPort = null;
+      parser = null;
       reject(err);
     });
   });
 }
 
+// Wait for ACK/NACK response
+function waitForResponse(
+  expectedChunk: number,
+  timeout: number = ACK_TIMEOUT
+): Promise<{ success: boolean; message?: string }> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve({ success: false, message: "Timeout" });
+    }, timeout);
+
+    const responseHandler = (line: string) => {
+      const parts = line.trim().split("|");
+      const cmd = parts[0];
+
+      if (cmd === "ACK") {
+        const chunkNum = parseInt(parts[1]);
+        if (chunkNum === expectedChunk) {
+          clearTimeout(timer);
+          parser?.off("data", responseHandler);
+          resolve({ success: true });
+        }
+      } else if (cmd === "NACK") {
+        const chunkNum = parseInt(parts[1]);
+        const reason = parts[2] || "Unknown error";
+        if (chunkNum === expectedChunk) {
+          clearTimeout(timer);
+          parser?.off("data", responseHandler);
+          resolve({ success: false, message: reason });
+        }
+      }
+    };
+
+    parser?.on("data", responseHandler);
+  });
+}
+
+// Send command and wait for ACK
+async function sendWithRetry(
+  port: SerialPort,
+  data: string,
+  chunkNum: number,
+  maxRetries: number = MAX_RETRIES
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    port.write(data);
+    
+    const response = await waitForResponse(chunkNum);
+    
+    if (response.success) {
+      return true;
+    }
+
+    console.log(`Retry ${attempt}/${maxRetries} for chunk ${chunkNum}: ${response.message}`);
+    
+    if (attempt === maxRetries) {
+      throw new Error(`Failed after ${maxRetries} attempts: ${response.message}`);
+    }
+    
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  
+  return false;
+}
+
 export async function POST(req: NextRequest) {
   let port: SerialPort | null = null;
+  const startTime = Date.now();
 
   try {
     const body = await req.json();
@@ -49,57 +125,66 @@ export async function POST(req: NextRequest) {
 
     const filepath = path.join(process.cwd(), "uploads", filename);
     if (!fs.existsSync(filepath)) {
-      return NextResponse.json({ error: "File not found on server" }, { status: 404 });
+      return NextResponse.json({ error: "File not found" }, { status: 404 });
     }
 
-    // ⚠️ เพิ่ม error handling สำหรับ serial port
     port = await getSerialPort();
     const fileBuffer = fs.readFileSync(filepath);
-
-    // Send metadata
-    await writeToPort(port, `UPLOAD_START|${filename}|${fileBuffer.length}\n`);
-
-    // Send chunks
+    const fileCRC = calculateCRC32(fileBuffer);
     const totalChunks = Math.ceil(fileBuffer.length / CHUNK_SIZE);
+
+    console.log(`Starting upload: ${filename} (${fileBuffer.length} bytes, ${totalChunks} chunks)`);
+
+    // 1. Send UPLOAD_START with checksum
+    const startCmd = `UPLOAD_START|${filename}|${fileBuffer.length}|${fileCRC}\n`;
+    await sendWithRetry(port, startCmd, -1);
+    console.log("✓ Upload initialized");
+
+    // 2. Send chunks with CRC
     for (let i = 0; i < fileBuffer.length; i += CHUNK_SIZE) {
       const chunk = fileBuffer.slice(i, i + CHUNK_SIZE);
-      const base64Chunk = chunk.toString("base64");
       const chunkNum = Math.floor(i / CHUNK_SIZE);
+      const chunkCRC = calculateCRC32(chunk);
+      const base64Chunk = chunk.toString("base64");
       
-      await writeToPort(port, `UPLOAD_CHUNK|${chunkNum}|${base64Chunk}\n`);
-      console.log(`Sent chunk ${chunkNum + 1}/${totalChunks}`);
+      const chunkCmd = `UPLOAD_CHUNK|${chunkNum}|${base64Chunk}|${chunkCRC}\n`;
+      await sendWithRetry(port, chunkCmd, chunkNum);
       
-      // ⚠️ รอให้ ESP32 ประมวลผล (อาจต้องปรับค่า delay)
-      await new Promise((r) => setTimeout(r, 50));
+      console.log(`✓ Chunk ${chunkNum + 1}/${totalChunks} sent`);
     }
 
-    // Finalize
-    await writeToPort(port, `UPLOAD_END|${filename}\n`);
-    await writeToPort(port, `EXECUTE|${filename}\n`);
+    // 3. Send UPLOAD_END
+    const endCmd = `UPLOAD_END|${filename}|${fileCRC}\n`;
+    await sendWithRetry(port, endCmd, -2);
+    console.log("✓ Upload finalized");
 
-    return NextResponse.json({ 
-      message: "File transmitted successfully", 
-      chunks: totalChunks 
+    // 4. Send EXECUTE command
+    const execCmd = `EXECUTE|${filename}\n`;
+    port.write(execCmd);
+
+    const elapsed = Date.now() - startTime;
+    const speed = (fileBuffer.length / 1024 / (elapsed / 1000)).toFixed(2);
+
+    return NextResponse.json({
+      success: true,
+      message: "File transmitted successfully",
+      stats: {
+        filename,
+        size: fileBuffer.length,
+        chunks: totalChunks,
+        duration: elapsed,
+        speed: `${speed} KB/s`,
+      },
     });
 
   } catch (e: any) {
-    console.error("Send to ESP error:", e);
-    return NextResponse.json({ 
-      error: `Transmission failed: ${e.message}` 
-    }, { status: 500 });
+    console.error("Transmission error:", e);
+    return NextResponse.json(
+      { error: `Transmission failed: ${e.message}` },
+      { status: 500 }
+    );
   }
 }
-
-// Helper function
-function writeToPort(port: SerialPort, data: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    port.write(data, (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
-}
-
 
 // อันนี้เป็นโค้ดที่ใช้บน esp32 ใช้รับไฟล์ผ่าน serial port 
 
